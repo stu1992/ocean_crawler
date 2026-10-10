@@ -63,11 +63,11 @@ static const int RXPin = 16, TXPin = 17;
 
 // system globals
 const int WATCHDOG_RESET = 60;
-const int WATCHDOG_WIFI = 15;
+const int WATCHDOG_WIFI = 10;
 const int REST_PAYLOAD_SIZE = 10;
 int watchdog = WATCHDOG_RESET;
 bool foundSignal = false;
-const unsigned long POWER_DOWN_PERIOD = 2*60; // seconds
+const unsigned long POWER_DOWN_PERIOD = 60*10; // seconds
 const unsigned long DIAGNOSTIC_PERIOD = 600000; // milliseconds
 const int GPS_POWER = 22;
 const int DIAGNOSTICS_OVERRIDE = 15;
@@ -196,9 +196,11 @@ static String stringL( int32_t degE7 )
 void clearReadingsBuffer(){
   // fire up wifi conneciton
   int connectionAttempt = 0;
+  WiFi.mode(WIFI_STA);
+  //WiFi.setTxPower(WIFI_POWER_11dBm); 
   WiFi.begin(SSID, WIFI_PASS);
   Serial.println("Connecting");
-  while (WiFi.status() != WL_CONNECTED || connectionAttempt < WATCHDOG_WIFI) {
+  while (WiFi.status() != WL_CONNECTED && connectionAttempt < WATCHDOG_WIFI) {
     delay(1000);
     connectionAttempt ++;
     Serial.print(".");
@@ -210,10 +212,6 @@ void clearReadingsBuffer(){
   if ((WiFi.status() == WL_CONNECTED)) {
     HTTPClient http;
     WiFiClient client;
-      // Your Domain name with URL path or IP address with path
-
-
-    // construct our json body for post
     
     File readingsDataFileIn = SD.open(readingsFile);
     while (readingsDataFileIn.available() && everythingWorked) {
@@ -237,7 +235,7 @@ void clearReadingsBuffer(){
       everythingWorked = false;
     }
     http.end();
-    delay(1000);
+    delay(50);
     }
 
     File diagnosticsDataFileIn = SD.open(diagnosticsFile);
@@ -258,11 +256,12 @@ void clearReadingsBuffer(){
     int httpResponseCodeDiagnostics = http.POST(httpRequestDataDiagnostics);
     Serial.println(httpRequestDataDiagnostics);
     Serial.println(httpResponseCodeDiagnostics);
-    if(httpResponseCodeDiagnostics != 200){
+    if(httpResponseCodeDiagnostics != 200 && httpResponseCodeDiagnostics != 400){ // discard 400 responses
+      Serial.println("raising exception");
       everythingWorked = false;
     }
     http.end();
-    delay(1000);
+    delay(50);
   }
   if(everythingWorked){
     SD.remove(readingsFile);
@@ -454,19 +453,22 @@ void loop()
         DEBUG_PORT.println(lastDiagnosticMessage);
         DEBUG_PORT.println(millisTracked);
         millisTracked+= millis();
+
         if((millisTracked > lastDiagnosticMessage + DIAGNOSTIC_PERIOD && successfulLocks > 0 && locks > 0) || digitalRead(DIAGNOSTICS_OVERRIDE) == HIGH){
           diagnostics();
           lastDiagnosticMessage = millisTracked;
           clearReadingsBuffer();
         }
-        DEBUG_PORT.println( "Sleeping" );
+
+        // turn off gps
         DEBUG_PORT.flush();
         DEBUG_PORT.end();
         gpsPort.flush();
         Serial2.end();
         digitalWrite(GPS_POWER, LOW);
-        // power down
-       
+
+        // power down 
+        DEBUG_PORT.println( "Sleeping" );
         esp_sleep_enable_timer_wakeup(POWER_DOWN_PERIOD * 1000000);
         esp_deep_sleep_start();
       }else{
