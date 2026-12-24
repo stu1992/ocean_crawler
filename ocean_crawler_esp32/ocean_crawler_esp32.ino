@@ -11,14 +11,7 @@ HTTPClient http;
 #include <SPIMemory.h>
 #include <ArduinoJson.h>
 
-#define FLASH_CS   5
-#define SLOT_SIZE  256          // Max bytes per JSON string (must divide evenly into 4096)
-#define SECTOR_SIZE 4096        // FL128LAVF1 sector erase size
-#define TOTAL_SLOTS (16777216UL / SLOT_SIZE) // 65,536 slots on 16 MB chip
 
-SPIFlash flash(FLASH_CS);
-RTC_DATA_ATTR uint32_t currentSlot = 0;
-RTC_DATA_ATTR uint32_t targetReadAddr = 0;
 //======================================================================
 //  Program: NMEAloc.ino
 //
@@ -52,6 +45,27 @@ RTC_DATA_ATTR uint32_t targetReadAddr = 0;
 //======================================================================
 
 
+/*
+using a mcp1700-3302e as a voltage regulator from 5V to 3.3v. It plugs in with the flat side facing you
+left pin is ground
+middle pin is 5v voltage in
+right pin ins 3.3v out
+
+I also have a voltage bridge from the battery to a voltage pin to get metrics on that
+
+4.7v |   |-|-|   |-ground for esp32 and battery
+     |   | | |   |
+     \10K/ | \10K/
+           |
+          voltage pin
+
+finally we have a mosfet switching the flash memory and gsp unit on and off when we need deep sleep on the 3.3v rail
+with the plastic facing you
+left pin is our triggering gpio to switch the load
+middle pin is connecting to the ground rail which is on the 3.3v always on circuit but not actually connected to the esp32
+right pin connects to the ground. which completes the circtuit for the 3.3v rail
+there is a 10k resistor between the left and right pins. the connection feels sticky otherwise
+*/
 
 // pull out serial pins for upload
 // tx UNO pin 1 goes to rx gps pin
@@ -59,6 +73,18 @@ RTC_DATA_ATTR uint32_t targetReadAddr = 0;
 // 9600 baud rate for serial
 #include <GPSport.h>
 static const int RXPin = 16, TXPin = 17;
+
+#define FLASH_CS   5
+#define SLOT_SIZE  256          // Max bytes per JSON string (must divide evenly into 4096)
+#define SECTOR_SIZE 4096        // FL128LAVF1 sector erase size
+#define TOTAL_SLOTS (8388608UL / SLOT_SIZE) // 65,536 slots on 16 MB chip. was 16777216UL but we want to partition the chip half for reads and half for diagnostics
+#define HALF_WAY (16777216UL / SLOT_SIZE) 
+SPIFlash flash(FLASH_CS);
+RTC_DATA_ATTR uint32_t currentReadSlot = 0;
+RTC_DATA_ATTR uint32_t targetReadAddr = 0;
+
+RTC_DATA_ATTR uint32_t currentDiagnosticsSlot = 8388608UL; // make this a constant
+RTC_DATA_ATTR uint32_t targetDiagnosticsReadAddr = 8388608UL;
 
 // system globals
 const int WATCHDOG_RESET = 60;
@@ -71,8 +97,7 @@ const unsigned long DIAGNOSTIC_PERIOD = 60000; // milliseconds
 const int GPS_POWER = 22;
 const int VOLTAGE_PIN = 32;
 const int DIAGNOSTICS_OVERRIDE = 15;
-const int SdchipSelect = 4;
-bool networkUp = true;
+
 RTC_DATA_ATTR unsigned long lastDiagnosticMessage = 0;
 RTC_DATA_ATTR unsigned long millisTracked = 0;
 RTC_DATA_ATTR unsigned long wokeUp = 0;
@@ -83,7 +108,7 @@ RTC_DATA_ATTR  uint32_t lastLockTimestamp = 0; // if we buffer diagnostics
 // retries
 RTC_DATA_ATTR  unsigned int tries = 0;
 char triesThisTime = 0; // we only want to count tries for a successful lock
-RTC_DATA_ATTR unsigned int successfulLocks = 1; // give me diagnostics just to prove wifi
+RTC_DATA_ATTR unsigned int successfulLocks = 1; // pretend we're getting stats
 float averageTryCount = 0;
 
 // satelites
@@ -93,7 +118,7 @@ float averageSatelliteCount = 0;
 
 // wakups
 RTC_DATA_ATTR unsigned int wakeups = 0;
-RTC_DATA_ATTR unsigned int locks = 0;
+RTC_DATA_ATTR unsigned int locks = 1; // pretend we're getting stats
 float averageWakeupPerLock = 0;
 
 
@@ -132,8 +157,18 @@ static NMEAGPS  gps; // This parses the GPS characters
 //  Print the 32-bit integer degrees *as if* they were high-precision floats
 
 // Helper: Find the first empty slot on boot so we don't overwrite existing logs
-uint32_t findNextEmptySlot() {
+uint32_t findNextReadEmptySlot() {
   for (uint32_t i = 0; i < TOTAL_SLOTS; i++) {
+    uint32_t addr = i * SLOT_SIZE;
+    // Erased NOR flash bytes always read as 0xFF
+    if (flash.readByte(addr) == 0xFF) {
+      return i;
+    }
+  }
+  return 0; // Chip is full, wrap around to 0
+}
+uint32_t findNextDiagnosticEmptySlot() {
+  for (uint32_t i = 8388608UL; i < 8388608UL + TOTAL_SLOTS; i++) {
     uint32_t addr = i * SLOT_SIZE;
     // Erased NOR flash bytes always read as 0xFF
     if (flash.readByte(addr) == 0xFF) {
@@ -161,7 +196,7 @@ bool logJsonRecordReading(long timestamp, String latitude, String longitude) {
     return false;
   }
 
-  uint32_t targetAddr = currentSlot * SLOT_SIZE;
+  uint32_t targetAddr = currentReadSlot * SLOT_SIZE;
 
   // 2. If we are at the start of a 4KB sector, erase it before writing
   if (targetAddr % SECTOR_SIZE == 0) {
@@ -170,27 +205,59 @@ bool logJsonRecordReading(long timestamp, String latitude, String longitude) {
 
   // 3. Write the JSON string to flash
   if (flash.writeStr(targetAddr, jsonStr)) {
-    Serial.printf("Saved to slot %lu (0x%06lX): %s\n", currentSlot, targetAddr, jsonStr.c_str());
-    currentSlot = (currentSlot + 1) % TOTAL_SLOTS; // Advance and wrap around if full
+    Serial.printf("Saved to slot %lu (0x%06lX): %s\n", currentReadSlot, targetAddr, jsonStr.c_str());
+    currentReadSlot = (currentReadSlot + 1) % TOTAL_SLOTS; // Advance and wrap around if full
     return true;
   }
 
   return false;
 }
 
-// Read all stored JSON records from slot 0 up to currentSlot
-void dumpAllJsonLogs() {
-  Serial.println("\n--- Dumping Stored JSON Logs ---");
-  for (uint32_t i = 0; i < currentSlot; i++) {
-    uint32_t addr = i * SLOT_SIZE;
-    String outputStr = "";
-    
-    if (flash.readStr(addr, outputStr)) {
-      Serial.println(outputStr);
-    }
+
+// Write a JSON string to the next available slot
+bool logJsonRecordDiagnostic(double averageTryCount, double averageSatelliteCount, double averageWakeupPerLock, long millisTracked, long lastLockTimestamp, double voltage) {
+  Serial.println("writing diagnotics");
+  // 1. Build the JSON string using ArduinoJson
+  JsonDocument doc;
+  doc["averageTryCount"] = averageTryCount;
+  doc["averageSatelliteCount"] = averageSatelliteCount;
+  doc["averageWakeupPerLock"] = averageWakeupPerLock;
+  doc["uptime"] = millisTracked;
+  doc["lastLockTimestamp"] = lastLockTimestamp;
+  doc["voltage"] = voltage;
+
+
+  String jsonStr;
+  serializeJson(doc, jsonStr);
+
+  // Safety check: ensure string + 2-byte length header fits in SLOT_SIZE
+  if (jsonStr.length() + 4 >= SLOT_SIZE) {
+    Serial.println("Error: JSON string too large for SLOT_SIZE!");
+    return false;
   }
-  Serial.println("--------------------------------\n");
+
+  uint32_t targetAddr = currentDiagnosticsSlot * SLOT_SIZE;
+
+  // 2. If we are at the start of a 4KB sector, erase it before writing
+  if (targetAddr % SECTOR_SIZE == 0) {
+    flash.eraseSector(targetAddr);
+  }
+
+  // 3. Write the JSON string to flash
+  if (flash.writeStr(targetAddr, jsonStr)) {
+    Serial.printf("Saved to slot %lu (0x%06lX): %s\n", currentDiagnosticsSlot, targetAddr, jsonStr.c_str());
+    currentDiagnosticsSlot = ((currentDiagnosticsSlot + 1) % HALF_WAY); // Advance and wrap around if full
+    Serial.print("diagnostics offset now ");
+    Serial.println(currentDiagnosticsSlot);
+    currentDiagnosticsSlot += 8388608UL; // move the offset up 
+    Serial.print("diagnostics slot now ");
+    Serial.println(currentDiagnosticsSlot);
+    return true;
+  }
+
+  return false;
 }
+
 
 static void printL( Print & outs, int32_t degE7 );
 static void printL( Print & outs, int32_t degE7 )
@@ -277,13 +344,13 @@ void clearReadingsBuffer(){
 
   //Serial.println("\n--- Dumping Stored JSON Logs ---");
     Serial.print("\ncurent slot is ");
-    Serial.println(currentSlot);
+    Serial.println(currentReadSlot);
     Serial.print("next read address is ");
     Serial.println(targetReadAddr);
     uint32_t i = targetReadAddr;
-  while ( i < currentSlot && everythingWorked) {
+  while ( i < currentReadSlot && everythingWorked) {
     Serial.print("\ncurent slot is ");
-    Serial.println(currentSlot);
+    Serial.println(currentReadSlot);
     Serial.print("next read address is ");
     Serial.println(targetReadAddr);
       int payloadCount = 0;
@@ -291,7 +358,7 @@ void clearReadingsBuffer(){
       http.begin(client, "http://192.168.0.150/api/addHistory");
       http.addHeader("content-type", "application/json");
       String httpRequestDataReadings = "{\"uuid\":\""+String(UUID)+"\", \"readings\":[";
-      while(i < currentSlot && payloadCount < REST_PAYLOAD_SIZE){
+      while(i < currentReadSlot && payloadCount < REST_PAYLOAD_SIZE){
       Serial.println("\nadding a read to the payload ");
       uint32_t addr = i * SLOT_SIZE;
 
@@ -328,13 +395,70 @@ void clearReadingsBuffer(){
     http.end();
     delay(50);
     }
+
+  // diagnostics
+  
+  //Serial.println("\n--- Dumping Stored JSON Logs ---");
+    Serial.print("\ncurent slot is ");
+    Serial.println(currentDiagnosticsSlot);
+    Serial.print("next read address is ");
+    Serial.println(currentDiagnosticsSlot);
+    i = targetDiagnosticsReadAddr;
+  while ( i < currentDiagnosticsSlot && everythingWorked) {
+    Serial.print("\ncurent slot is ");
+    Serial.println(currentDiagnosticsSlot);
+    Serial.print("next read address is ");
+    Serial.println(targetDiagnosticsReadAddr);
+
+      int payloadCount = 0;
+      bool hasMultipleElements = false;
+      http.begin(client, "http://192.168.0.150/api/addDiagnostics");
+      http.addHeader("content-type", "application/json");
+      String httpRequestDataReadings = "{\"uuid\":\""+String(UUID)+"\", \"diagnostics\":[";
+      while(i < currentDiagnosticsSlot && payloadCount < REST_PAYLOAD_SIZE){
+      Serial.println("\nadding a diagnostic to the payload ");
+      uint32_t addr = i * SLOT_SIZE;
+
+      String flashRead ="";
+      if (flash.readStr(addr, flashRead)) {
+        Serial.print("found: [");
+        Serial.print(flashRead);
+        Serial.print("]\n");
+      if(hasMultipleElements){
+      httpRequestDataReadings +=","; // technically not correct JSON if we have a leading or trailing comma
+      }
+      httpRequestDataReadings += flashRead;
+      
+      hasMultipleElements = true;
+      }else{
+        Serial.print("done\n");
+        break;
+      }
+      i++;
+      payloadCount++;
+    }
+    httpRequestDataReadings+= "]}";
+      Serial.println("--------------------------------\n");
+    int httpResponseCodeReadings = http.POST(httpRequestDataReadings);
+    Serial.println(httpRequestDataReadings);
+    Serial.println(httpResponseCodeReadings);
+    if(httpResponseCodeReadings != 200){
+      everythingWorked = false;
+      Serial.println("\nfailed with " + httpResponseCodeReadings);
+    }else{
+      targetDiagnosticsReadAddr = i; // take our current seek point to where the iteration is
+      Serial.println("\nsuccess");
+    }
+    http.end();
+    delay(50);
+    }
   }
 
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
 }
 
-/*
+
 void ocean_crawler_diagnostics()
 {
   averageTryCount =  (float)tries / (float)successfulLocks;
@@ -352,30 +476,12 @@ void ocean_crawler_diagnostics()
     DEBUG_PORT.print(", \"lastLockTimestamp\" : ");
     DEBUG_PORT.print(lastLockTimestamp);
     DEBUG_PORT.print(", \"voltage\" : ");
-    DEBUG_PORT.print(analogRead(VOLTAGE_PIN)* 0.0017341286749);
+    DEBUG_PORT.print(double((analogRead(VOLTAGE_PIN)* 2))/1000);
     DEBUG_PORT.println("}}");
-
-    File dataFileOut = SD.open(diagnosticsFile, FILE_APPEND);
-    if(dataFileOut){
-      dataFileOut.print("{\"averageTryCount\" : ");
-      dataFileOut.print(averageTryCount);
-      dataFileOut.print(", \"averageSatelliteCount\" : ");
-      dataFileOut.print(averageSatelliteCount);
-      dataFileOut.print(", \"averageWakeupPerLock\" : ");
-      dataFileOut.print(averageWakeupPerLock);
-      dataFileOut.print(", \"uptime\" : ");
-      dataFileOut.print(millisTracked);
-      dataFileOut.print(", \"lastLockTimestamp\" : ");
-      dataFileOut.print(lastLockTimestamp);
-      dataFileOut.print(", \"voltage\" : ");
-      dataFileOut.print(analogRead(VOLTAGE_PIN) * 0.0017341286749);
-      dataFileOut.print("}\n");
-      dataFileOut.close();
-    }else{
-      DEBUG_PORT.println("failed to open diagnostics file");
-    }
+    logJsonRecordDiagnostic(averageTryCount, averageSatelliteCount, averageWakeupPerLock, millisTracked, lastLockTimestamp, double((analogRead(VOLTAGE_PIN)* 2))/1000);
+    DEBUG_PORT.println("updated");
 }
-*/
+
 
 static void doSomeWork( const gps_fix & fix );
 static void doSomeWork( const gps_fix & fix )
@@ -444,7 +550,7 @@ void setup()
 {
   pinMode(GPS_POWER, OUTPUT);
   digitalWrite(GPS_POWER, HIGH);
-  //pinMode(VOLTAGE_PIN, INPUT);
+  pinMode(VOLTAGE_PIN, INPUT);
   
   pinMode(DIAGNOSTICS_OVERRIDE, INPUT);
   DEBUG_PORT.begin(115200);
@@ -462,7 +568,6 @@ void setup()
   #ifdef NMEAGPS_NO_MERGING
     DEBUG_PORT.println( F("Only displaying data from xxRMC sentences.\n  Other sentences may be parsed, but their data will not be displayed.") );
   #endif
-
   DEBUG_PORT.flush();
     while (!flash.begin()) {
    
@@ -472,11 +577,16 @@ void setup()
   }
   //flash.powerUp();
   Serial.println("Flash init SUCCESS"); 
-  Serial.print("Current write location:");
-  Serial.println(currentSlot);
-  Serial.print("Current read location:"); 
+  Serial.print("Current reads write location: ");
+  Serial.println(currentReadSlot);
+  Serial.print("Current reads read location: "); 
   Serial.println(targetReadAddr);
-  
+    Serial.print("Current diagnostics write location: ");
+  Serial.println(currentDiagnosticsSlot);
+  Serial.print("Current diagnostics read location: "); 
+  Serial.println(targetDiagnosticsReadAddr);
+  Serial.print("Battery voltage: "); 
+  Serial.println(double((analogRead(VOLTAGE_PIN)* 2))/1000);
   Serial2.begin(9600, SERIAL_8N1, RXPin, TXPin); 
   wakeups++; //diagnostics
 }
@@ -504,8 +614,8 @@ void loop()
         millisTracked+= millis();
 
 
-        if((millisTracked > lastDiagnosticMessage + DIAGNOSTIC_PERIOD && successfulLocks > 0 && locks > 0 && (targetReadAddr < currentSlot)) || digitalRead(DIAGNOSTICS_OVERRIDE) == HIGH){
-          //diagnostics();
+        if((millisTracked > lastDiagnosticMessage + DIAGNOSTIC_PERIOD && successfulLocks > 0 && locks > 0 /* && (targetReadAddr < currentReadSlot) || targetDiagnosticsReadAddr < currentDiagnosticsSlot*/) || digitalRead(DIAGNOSTICS_OVERRIDE) == HIGH){
+          ocean_crawler_diagnostics();
           DEBUG_PORT.println( "uploading to server" );
           lastDiagnosticMessage = millisTracked;
           clearReadingsBuffer();

@@ -96,7 +96,8 @@ app.MapPost("/addDiagnostics", (DiagnosticsDto payload, DiagnosticsContext diagn
                 averageSatelliteCount = diag.averageSatelliteCount,
                 averageTryCount = diag.averageTryCount,
                 averageWakeupPerLock = diag.averageWakeupPerLock,
-                Uptime = diag.uptime
+                Uptime = diag.uptime,
+                voltage = diag.voltage,
             };
             diagnosticsContext.diagnostics_history.Add(entity);
             diagnosticsContext.SaveChanges();
@@ -119,4 +120,4 @@ class LocationInfo()
 }
 public record DiagnosticsDto(string uuid, List<Diagnostics> diagnostics);
 
-public record Diagnostics(long lastLockTimestamp, double averageTryCount, double averageSatelliteCount, double averageWakeupPerLock, long uptime);
+public record Diagnostics(long lastLockTimestamp, double averageTryCount, double averageSatelliteCount, double averageWakeupPerLock, long uptime, double voltage);

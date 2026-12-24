@@ -27,6 +27,8 @@ public class DiagnosticsHistoryEntity
 
     [Column("average_wakeup_per_lock")]
     public double averageWakeupPerLock { get; set; }
+    [Column("voltage")]
+    public double voltage { get; set; }
 
 }
 
