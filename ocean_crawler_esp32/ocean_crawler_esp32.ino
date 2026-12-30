@@ -1,51 +1,16 @@
 #include "secrets.h"
 #include <NMEAGPS.h>
 
-// wifi library
 #include <WiFi.h>
-//#include <WiFiMulti.h>
-
-#include <HTTPClient.h>
-HTTPClient http;
+#include <Arduino.h>
+#include <NimBLEDevice.h>
 
 #include <SPIMemory.h>
 #include <ArduinoJson.h>
 
-
-//======================================================================
-//  Program: NMEAloc.ino
-//
-//  Description:  This program only parses an RMC sentence for the lat/lon.
-//
-//  Prerequisites:
-//     1) NMEA.ino works with your device (correct TX/RX pins and baud rate)
-//     2) The RMC sentence has been enabled.
-//     3) Your device sends an RMC sentence (e.g., $GPRMC).
-//
-//  'Serial' is for debug output to the Serial Monitor window.
-//
-//  License:
-//    Copyright (C) 2014-2017, SlashDevin
-//
-//    This file is part of NeoGPS
-//
-//    NeoGPS is free software: you can redistribute it and/or modify
-//    it under the terms of the GNU General Public License as published by
-//    the Free Software Foundation, either version 3 of the License, or
-//    (at your option) any later version.
-//
-//    NeoGPS is distributed in the hope that it will be useful,
-//    but WITHOUT ANY WARRANTY; without even the implied warranty of
-//    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-//    GNU General Public License for more details.
-//
-//    You should have received a copy of the GNU General Public License
-//    along with NeoGPS.  If not, see <http://www.gnu.org/licenses/>.
-//
-//======================================================================
-
-
 /*
+High level schematics
+
 using a mcp1700-3302e as a voltage regulator from 5V to 3.3v. It plugs in with the flat side facing you
 left pin is ground
 middle pin is 5v voltage in
@@ -67,534 +32,495 @@ right pin connects to the ground. which completes the circtuit for the 3.3v rail
 there is a 10k resistor between the left and right pins. the connection feels sticky otherwise
 */
 
-// pull out serial pins for upload
-// tx UNO pin 1 goes to rx gps pin
-// rx UNO pin 0 goes to tx gps pin
-// 9600 baud rate for serial
+//------------------------------------------------------------
+// Pins, Flash & RTC Ring-Buffer State
+//------------------------------------------------------------
 #include <GPSport.h>
 static const int RXPin = 16, TXPin = 17;
 
-#define FLASH_CS   5
-#define SLOT_SIZE  256          // Max bytes per JSON string (must divide evenly into 4096)
-#define SECTOR_SIZE 4096        // FL128LAVF1 sector erase size
-#define HALF_WAY_ADDRESS 1048576
-#define TOTAL_SLOTS (HALF_WAY_ADDRESS / SLOT_SIZE) // 65,536 slots on 16 MB chip. was 16777216UL but we want to partition the chip half for reads and half for diagnostics
-#define HALF_WAY (HALF_WAY_ADDRESS / SLOT_SIZE) 
+#define SLEEP_SECONDS      10
+#define WAKE_TIMEOUT_MS    15000
+
+#define FLASH_CS           5
+#define SLOT_SIZE          256
+#define SECTOR_SIZE        4096
+#define HALF_WAY_ADDRESS   1048576
+#define TOTAL_SLOTS        (HALF_WAY_ADDRESS / SLOT_SIZE)
+#define HALF_WAY           (HALF_WAY_ADDRESS / SLOT_SIZE)
+
 SPIFlash flash(FLASH_CS);
+
+// Readings ring buffer: [0, HALF_WAY)
 RTC_DATA_ATTR uint32_t currentReadSlot = 0;
-RTC_DATA_ATTR uint32_t targetReadAddr = 0;
+RTC_DATA_ATTR uint32_t targetReadSlot = 0;
+RTC_DATA_ATTR uint32_t pendingReadCount = 0;
 
-RTC_DATA_ATTR uint32_t currentDiagnosticsSlot = HALF_WAY; // make this a constant
-RTC_DATA_ATTR uint32_t targetDiagnosticsReadAddr = HALF_WAY;
+// Diagnostics ring buffer: [HALF_WAY, 2 * HALF_WAY)
+RTC_DATA_ATTR uint32_t currentDiagnosticsSlot = HALF_WAY;
+RTC_DATA_ATTR uint32_t targetDiagnosticsSlot = HALF_WAY;
+RTC_DATA_ATTR uint32_t pendingDiagCount = 0;
 
-// system globals
 const int WATCHDOG_RESET = 60;
-const int WATCHDOG_WIFI = 10;
-const int REST_PAYLOAD_SIZE = 10;
+// Keep small & repeatable so JSON stays well inside negotiated MTU without chunking
+const int REST_PAYLOAD_SIZE = 1;
 int watchdog = WATCHDOG_RESET;
 bool foundSignal = false;
-const unsigned long POWER_DOWN_PERIOD = 60; // seconds
-const unsigned long DIAGNOSTIC_PERIOD = 60000; // milliseconds
+const unsigned long POWER_DOWN_PERIOD = 60*5;
+const unsigned long DIAGNOSTIC_PERIOD = 60000;
 const int GPS_POWER = 22;
 const int VOLTAGE_PIN = 32;
 const int DIAGNOSTICS_OVERRIDE = 15;
 
 RTC_DATA_ATTR unsigned long lastDiagnosticMessage = 0;
 RTC_DATA_ATTR unsigned long millisTracked = 0;
-RTC_DATA_ATTR unsigned long wokeUp = 0;
+RTC_DATA_ATTR uint32_t lastLockTimestamp = 0;
 
-// diagnostics 
-
-RTC_DATA_ATTR  uint32_t lastLockTimestamp = 0; // if we buffer diagnostics
-// retries
-RTC_DATA_ATTR  unsigned int tries = 0;
-char triesThisTime = 0; // we only want to count tries for a successful lock
-RTC_DATA_ATTR unsigned int successfulLocks = 1; // pretend we're getting stats
+RTC_DATA_ATTR unsigned int tries = 0;
+char triesThisTime = 0;
+RTC_DATA_ATTR unsigned int successfulLocks = 1; // make one just to force a diagnostics read
 float averageTryCount = 0;
 
-// satelites
 RTC_DATA_ATTR unsigned int attempts = 0;
 RTC_DATA_ATTR unsigned int totalSatellites = 0;
 float averageSatelliteCount = 0;
 
-// wakups
 RTC_DATA_ATTR unsigned int wakeups = 0;
-RTC_DATA_ATTR unsigned int locks = 1; // pretend we're getting stats
+RTC_DATA_ATTR unsigned int locks = 1; // make one just to force a diagnostics read
 float averageWakeupPerLock = 0;
 
+//------------------------------------------------------------
+// BLE Config & Synchronization
+//------------------------------------------------------------
+#define BLE_TIMEOUT_MS  10000
+#define API_TIMEOUT_MS  12000
+
+#define SERVICE_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define TX_CHAR_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+#define STATUS_UUID  "1c95d5e3-d8f7-413a-bf3d-7a2e5d7be87e"
+
+NimBLECharacteristic* pDataChar = nullptr;
+NimBLECharacteristic* pStatusChar = nullptr;
+
+volatile bool deviceConnected = false;
+volatile bool clientSubscribed = false;
+volatile bool indicateInFlight = false;
+volatile bool indicateAcked = false;
+volatile int  pythonStatus = -1;
+
+class ServerCallbacks : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
+        deviceConnected = true;
+    }
+    void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
+        deviceConnected = false;
+        clientSubscribed = false;
+        indicateInFlight = false;
+        NimBLEDevice::startAdvertising();
+    }
+};
+
+class DataCallbacks : public NimBLECharacteristicCallbacks {
+    void onSubscribe(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo, uint16_t subValue) override {
+        clientSubscribed = (subValue & 0x0002) != 0;
+    }
+
+    void onStatus(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo, int code) override {
+        if (code == BLE_HS_EDONE) {
+            indicateAcked = true;
+        }
+        indicateInFlight = false;
+    }
+};
+
+class StatusCallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
+        std::string val = pChar->getValue();
+        if (!val.empty()) {
+            pythonStatus = static_cast<uint8_t>(val[0]);
+        }
+    }
+};
 
 //------------------------------------------------------------
-// Check that the config files are set up properly
-
+// NeoGPS Checks
+//------------------------------------------------------------
 #if !defined( NMEAGPS_PARSE_RMC )
   #error You must uncomment NMEAGPS_PARSE_RMC in NMEAGPS_cfg.h!
 #endif
-
 #if !defined( GPS_FIX_TIME )
   #error You must uncomment GPS_FIX_TIME in GPSfix_cfg.h!
 #endif
-
 #if !defined( GPS_FIX_LOCATION )
   #error You must uncomment GPS_FIX_LOCATION in GPSfix_cfg.h!
 #endif
-
 #if !defined( GPS_FIX_SPEED )
   #error You must uncomment GPS_FIX_SPEED in GPSfix_cfg.h!
 #endif
-
 #if !defined( GPS_FIX_SATELLITES )
   #error You must uncomment GPS_FIX_SATELLITES in GPSfix_cfg.h!
 #endif
-
 #ifdef NMEAGPS_INTERRUPT_PROCESSING
   #error You must *NOT* define NMEAGPS_INTERRUPT_PROCESSING in NMEAGPS_cfg.h!
 #endif
 
+static NMEAGPS gps;
+
 //------------------------------------------------------------
-
-static NMEAGPS  gps; // This parses the GPS characters
-
-// Write a JSON string to the next available slot
+// Flash Ring-Buffer Logging Helpers
+//------------------------------------------------------------
 bool logJsonRecordReading(uint32_t timestamp, String latitude, String longitude) {
-  // 1. Build the JSON string using ArduinoJson
   JsonDocument doc;
   doc["timestamp"] = timestamp;
   doc["latitude"] = serialized(latitude);
   doc["longitude"] = serialized(longitude);
-  //Serial.println(doc);
 
   String jsonStr;
   serializeJson(doc, jsonStr);
-
-  // Safety check: ensure string + 2-byte length header fits in SLOT_SIZE
   if (jsonStr.length() + 4 >= SLOT_SIZE) {
     Serial.println("Error: JSON string too large for SLOT_SIZE!");
     return false;
   }
 
   uint32_t targetAddr = currentReadSlot * SLOT_SIZE;
-
-  // 2. If we are at the start of a 4KB sector, erase it before writing
   if (targetAddr % SECTOR_SIZE == 0) {
     Serial.println("erasing sector");
     flash.eraseSector(targetAddr);
   }
 
-  // 3. Write the JSON string to flash
-  if(flash.writeStr(targetAddr, jsonStr)) {
-  Serial.printf("Saved to slot %lu (0x%06lX): %s\n", currentReadSlot, targetAddr, jsonStr.c_str());
-  currentReadSlot = (currentReadSlot + 1) % HALF_WAY; // Advance and wrap around if full
-  return true;
+  if (flash.writeStr(targetAddr, jsonStr)) {
+    Serial.printf("Saved reading slot %lu (0x%06lX): %s\n", currentReadSlot, targetAddr, jsonStr.c_str());
+    currentReadSlot = (currentReadSlot + 1) % HALF_WAY;
+    if (pendingReadCount < HALF_WAY) {
+      pendingReadCount++;
+    } else {
+      targetReadSlot = (targetReadSlot + 1) % HALF_WAY;
+    }
+    return true;
   }
   return false;
 }
 
-
-// Write a JSON string to the next available slot
-bool logJsonRecordDiagnostic(double averageTryCount, double averageSatelliteCount, double averageWakeupPerLock, long millisTracked, long lastLockTimestamp, double voltage) {
-  Serial.println("writing diagnotics");
-  // 1. Build the JSON string using ArduinoJson
+bool logJsonRecordDiagnostic(double avgTry, double avgSat, double avgWake, long uptimeMs, long lastLockTs, double voltage) {
   JsonDocument doc;
-  doc["averageTryCount"] = averageTryCount;
-  doc["averageSatelliteCount"] = averageSatelliteCount;
-  doc["averageWakeupPerLock"] = averageWakeupPerLock;
-  doc["uptime"] = millisTracked;
-  doc["lastLockTimestamp"] = lastLockTimestamp;
+  doc["averageTryCount"] = avgTry;
+  doc["averageSatelliteCount"] = avgSat;
+  doc["averageWakeupPerLock"] = avgWake;
+  doc["uptime"] = uptimeMs;
+  doc["lastLockTimestamp"] = lastLockTs;
   doc["voltage"] = voltage;
-
 
   String jsonStr;
   serializeJson(doc, jsonStr);
-
-  // Safety check: ensure string + 2-byte length header fits in SLOT_SIZE
   if (jsonStr.length() + 4 >= SLOT_SIZE) {
-    Serial.println("Error: JSON string too large for SLOT_SIZE!");
+    Serial.println("Error: Diagnostic JSON too large for SLOT_SIZE!");
     return false;
   }
 
   uint32_t targetAddr = currentDiagnosticsSlot * SLOT_SIZE;
-
-  // 2. If we are at the start of a 4KB sector, erase it before writing
   if (targetAddr % SECTOR_SIZE == 0) {
     Serial.println("erasing sector");
     flash.eraseSector(targetAddr);
   }
 
-  // 3. Write the JSON string to flash
   if (flash.writeStr(targetAddr, jsonStr)) {
-    Serial.printf("Saved to slot %lu (0x%06lX): %s\n", currentDiagnosticsSlot, targetAddr, jsonStr.c_str());
-    Serial.println(HALF_WAY);
-    Serial.println(currentDiagnosticsSlot);
-    currentDiagnosticsSlot = ((currentDiagnosticsSlot + 1) % HALF_WAY); // Advance and wrap around if full
-    Serial.print("diagnostics offset now ");
-    Serial.println(currentDiagnosticsSlot);
-    currentDiagnosticsSlot += HALF_WAY; // move the offset up 
-    Serial.print("diagnostics slot now ");
-    Serial.println(currentDiagnosticsSlot);
+    Serial.printf("Saved diag slot %lu (0x%06lX): %s\n", currentDiagnosticsSlot, targetAddr, jsonStr.c_str());
+    uint32_t offset = (currentDiagnosticsSlot - HALF_WAY + 1) % HALF_WAY;
+    currentDiagnosticsSlot = HALF_WAY + offset;
+    if (pendingDiagCount < HALF_WAY) {
+      pendingDiagCount++;
+    } else {
+      uint32_t readOffset = (targetDiagnosticsSlot - HALF_WAY + 1) % HALF_WAY;
+      targetDiagnosticsSlot = HALF_WAY + readOffset;
+    }
     return true;
   }
-
   return false;
 }
 
-
-static void printL( Print & outs, int32_t degE7 );
-static void printL( Print & outs, int32_t degE7 )
-{
-  // Extract and print negative sign
-  if (degE7 < 0) {
-    degE7 = -degE7;
-    outs.print( '-' );
-  }
-
-  // Whole degrees
-  int32_t deg = degE7 / 10000000L;
-  outs.print( deg );
-  outs.print( '.' );
-
-  // Get fractional degrees
-  degE7 -= deg*10000000L;
-
-  // Print leading zeroes, if needed
-  int32_t factor = 1000000L;
-  while ((degE7 < factor) && (factor > 1L)){
-    outs.print( '0' );
-    factor /= 10L;
-  }
-  
-  // Print fractional degrees
-  outs.print( degE7 );
-}
-
-static String stringL( int32_t degE7 );
-static String stringL( int32_t degE7 )
-{
+static String stringL(int32_t degE7) {
   String result = "";
-  // Extract and print negative sign
-  if (degE7 < 0) {
-    degE7 = -degE7;
-    result += ( '-' );
-  }
-
-  // Whole degrees
+  if (degE7 < 0) { degE7 = -degE7; result += '-'; }
   int32_t deg = degE7 / 10000000L;
-  result += ( deg );
-  result += ( '.' );
-
-  // Get fractional degrees
-  degE7 -= deg*10000000L;
-
-  // Print leading zeroes, if needed
+  result += deg; result += '.';
+  degE7 -= deg * 10000000L;
   int32_t factor = 1000000L;
-  while ((degE7 < factor) && (factor > 1L)){
-    result += ( '0' );
-    factor /= 10L;
-  }
-  
-  // Print fractional degrees
-  result += ( degE7 );
+  while ((degE7 < factor) && (factor > 1L)) { result += '0'; factor /= 10L; }
+  result += degE7;
   return result;
 }
 
-void clearReadingsBuffer(){
-
-  // fire up wifi conneciton
-  int connectionAttempt = 0;
-  WiFi.mode(WIFI_STA);
-  WiFi.setTxPower(WIFI_POWER_11dBm);
-  WiFi.begin(SSID, WIFI_PASS);
-  Serial.println("Connecting");
-  while (WiFi.status() != WL_CONNECTED && connectionAttempt < WATCHDOG_WIFI) {
-    delay(1000);
-    connectionAttempt ++;
-    Serial.print(".");
+//------------------------------------------------------------
+// Paginated BLE Indication + ACK Helper
+//------------------------------------------------------------
+bool sendPageAndWaitAck(const String& payload) {
+  if (!deviceConnected || !clientSubscribed || pDataChar == nullptr) {
+    return false;
   }
 
+  indicateAcked = false;
+  indicateInFlight = true;
+  pythonStatus = -1;
 
-  // try and connect
-  bool everythingWorked = true; // blunt tool to not remove unpersisted events.
-  if ((WiFi.status() == WL_CONNECTED)) {
-    HTTPClient http;
-    WiFiClient client;
-    Serial.println("Connected");
-    delay(2000);
-    
-    uint32_t i = targetReadAddr;
-  while ( i < currentReadSlot && everythingWorked) {
-    Serial.print("\ncurent slot is ");
-    Serial.println(currentReadSlot);
-    Serial.print("next read address is ");
-    Serial.println(targetReadAddr);
-      int payloadCount = 0;
-      bool hasMultipleElements = false;
-      http.begin(client, "http://192.168.0.150/api/addHistory");
-      http.addHeader("content-type", "application/json");
-      String httpRequestDataReadings = "{\"uuid\":\""+String(UUID)+"\", \"readings\":[";
-      while(i < currentReadSlot && payloadCount < REST_PAYLOAD_SIZE){
-      Serial.println("\nadding a read to the payload ");
-      uint32_t addr = i * SLOT_SIZE;
+  pDataChar->setValue(reinterpret_cast<const uint8_t*>(payload.c_str()), payload.length());
+  if (!pDataChar->indicate()) {
+    indicateInFlight = false;
+    Serial.println("indicate() failed to queue");
+    return false;
+  }
+  Serial.println("Sent page: " + payload);
 
-      String flashRead ="";
-      Serial.println(addr);
-      if (flash.readStr(addr, flashRead)) {
-        Serial.print("found: [");
-        Serial.print(flashRead);
-        Serial.print("]\n");
-      if(hasMultipleElements){
-      httpRequestDataReadings +=","; // technically not correct JSON if we have a leading or trailing comma
-      }
-      httpRequestDataReadings += flashRead;
-      
-      hasMultipleElements = true;
-      }else{
-        Serial.print("done\n");
-        break;
-      }
-      i++;
-      payloadCount++;
-    }
-    httpRequestDataReadings+= "]}";
-      Serial.println("--------------------------------\n");
-    int httpResponseCodeReadings = http.POST(httpRequestDataReadings);
-    Serial.println(httpRequestDataReadings);
-    Serial.println(httpResponseCodeReadings);
-    if(httpResponseCodeReadings != 200){
-      everythingWorked = false;
-      Serial.println("\nfailed with " + httpResponseCodeReadings);
-    }else{
-      targetReadAddr = i; // take our current seek point to where the iteration is
-      Serial.println("\nsuccess");
-    }
-    http.end();
-    delay(50);
-    }
-
-  // diagnostics
-  
-  //Serial.println("\n--- Dumping Stored JSON Logs ---");
-    uint32_t n = targetDiagnosticsReadAddr;
-  while ( n < currentDiagnosticsSlot && everythingWorked) {
-    Serial.print("\ncurrent diagnostics slot is ");
-    Serial.println(currentDiagnosticsSlot);
-    Serial.print("next diagnostics address is ");
-    Serial.println(targetDiagnosticsReadAddr);
-
-      int payloadCount = 0;
-      bool hasMultipleElements = false;
-      http.begin(client, "http://192.168.0.150/api/addDiagnostics");
-      http.addHeader("content-type", "application/json");
-      String httpRequestDataReadings = "{\"uuid\":\""+String(UUID)+"\", \"diagnostics\":[";
-      while(n < currentDiagnosticsSlot && payloadCount < REST_PAYLOAD_SIZE){
-      Serial.println("\nadding a diagnostic to the payload ");
-      uint32_t addr = n * SLOT_SIZE;
-
-      String flashRead ="";
-      Serial.println(addr);
-      if (flash.readStr(addr, flashRead)) {
-        Serial.print("found: [");
-        Serial.print(flashRead);
-        Serial.print("]\n");
-      if(hasMultipleElements){
-      httpRequestDataReadings +=","; // technically not correct JSON if we have a leading or trailing comma
-      }
-      httpRequestDataReadings += flashRead;
-      
-      hasMultipleElements = true;
-      }else{
-        Serial.print("done\n");
-        break;
-      }
-      n++;
-      payloadCount++;
-    }
-    httpRequestDataReadings+= "]}";
-      Serial.println("--------------------------------\n");
-    int httpResponseCodeReadings = http.POST(httpRequestDataReadings);
-    Serial.println(httpRequestDataReadings);
-    Serial.println(httpResponseCodeReadings);
-    if(httpResponseCodeReadings != 200){
-      everythingWorked = false;
-      Serial.println("\nfailed with " + httpResponseCodeReadings);
-    }else{
-      targetDiagnosticsReadAddr =n; // take our current seek point to where the iteration is
-      Serial.println("\nsuccess");
-    }
-    http.end();
-    delay(50);
-    }
+  unsigned long ackStart = millis();
+  while (indicateInFlight && (millis() - ackStart < BLE_TIMEOUT_MS)) {
+    delay(20);
+  }
+  if (!indicateAcked) {
+    Serial.println("Timed out waiting for BLE indication ACK");
+    return false;
   }
 
-  WiFi.disconnect(true);
+  unsigned long statusStart = millis();
+  while (pythonStatus == -1 && (millis() - statusStart < API_TIMEOUT_MS)) {
+    delay(20);
+  }
+  if (pythonStatus != 1) {
+    Serial.printf("Python rejected or timed out (status=%d)\n", pythonStatus);
+    return false;
+  }
+
+  return true;
+}
+
+bool sendPendingPages(
+    const char* keyName,
+    uint32_t baseSlot,
+    uint32_t& cursorSlot,
+    uint32_t& pendingCount
+) {
+  while (pendingCount > 0) {
+    int count = 0;
+    uint32_t nextSlot = cursorSlot;
+    uint32_t toTake = (pendingCount < static_cast<uint32_t>(REST_PAYLOAD_SIZE))
+                          ? pendingCount
+                          : static_cast<uint32_t>(REST_PAYLOAD_SIZE);
+
+    String body = "{\"uuid\":\"" + String(UUID) + "\",\"" + String(keyName) + "\":[";
+
+    while (count < static_cast<int>(toTake)) {
+      String flashRead = "";
+      uint32_t addr = nextSlot * SLOT_SIZE;
+      if (!flash.readStr(addr, flashRead)) {
+        break;
+      }
+      if (count > 0) {
+        body += ",";
+      }
+      body += flashRead;
+
+      uint32_t rel = (nextSlot - baseSlot + 1) % HALF_WAY;
+      nextSlot = baseSlot + rel;
+      count++;
+    }
+    body += "]}";
+
+    if (count == 0) {
+      break;
+    }
+
+    if (!sendPageAndWaitAck(body)) {
+      return false;
+    }
+
+    cursorSlot = nextSlot;
+    pendingCount -= static_cast<uint32_t>(count);
+  }
+  return true;
+}
+
+void clearReadingsBuffer() {
   WiFi.mode(WIFI_OFF);
+  NimBLEDevice::init("ESP32_Sender");
+  NimBLEDevice::setMTU(256);
+
+  NimBLEServer* pServer = NimBLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+
+  NimBLEService* pService = pServer->createService(SERVICE_UUID);
+  pDataChar = pService->createCharacteristic(
+      TX_CHAR_UUID,
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::INDICATE
+  );
+  pDataChar->setCallbacks(new DataCallbacks());
+
+  pStatusChar = pService->createCharacteristic(
+      STATUS_UUID,
+      NIMBLE_PROPERTY::WRITE
+  );
+  pStatusChar->setCallbacks(new StatusCallbacks());
+
+  pService->start();
+  NimBLEDevice::getAdvertising()->addServiceUUID(SERVICE_UUID);
+  NimBLEDevice::startAdvertising();
+
+  unsigned long startMs = millis();
+  while ((!deviceConnected || !clientSubscribed) && (millis() - startMs < BLE_TIMEOUT_MS)) {
+    delay(100);
+  }
+
+  if (!deviceConnected || !clientSubscribed) {
+    Serial.println("BLE client did not connect/subscribe in time.");
+    return;
+  }
+
+  bool ok = sendPendingPages("readings", 0, targetReadSlot, pendingReadCount);
+  if (ok) {
+    ok = sendPendingPages("diagnostics", HALF_WAY, targetDiagnosticsSlot, pendingDiagCount);
+  }
+  Serial.printf("Transfer complete, ok=%d (pending reads=%lu, diags=%lu)\n",
+                ok ? 1 : 0, pendingReadCount, pendingDiagCount);
 }
 
+void ocean_crawler_diagnostics() {
+  averageTryCount = static_cast<float>(tries) / static_cast<float>(successfulLocks);
+  averageSatelliteCount = static_cast<float>(totalSatellites) / static_cast<float>(attempts ? attempts : 1);
+  averageWakeupPerLock = static_cast<float>(wakeups) / static_cast<float>(locks);
 
-void ocean_crawler_diagnostics()
-{
-  averageTryCount =  (float)tries / (float)successfulLocks;
-  averageSatelliteCount = (float)totalSatellites / (float)attempts;
-  averageWakeupPerLock = (float)wakeups / (float)locks;
-    DEBUG_PORT.print("UPDATE: {\"diagnostics\" : {");
-    DEBUG_PORT.print("\"averageTryCount\" : ");
-    DEBUG_PORT.print(averageTryCount);
-    DEBUG_PORT.print(", \"averageSatelliteCount\" : ");
-    DEBUG_PORT.print(averageSatelliteCount);
-    DEBUG_PORT.print(", \"averageWakeupPerLock\" : ");
-    DEBUG_PORT.print(averageWakeupPerLock);
-    DEBUG_PORT.print(", \"uptime\" : ");
-    DEBUG_PORT.print(millisTracked);
-    DEBUG_PORT.print(", \"lastLockTimestamp\" : ");
-    DEBUG_PORT.print(lastLockTimestamp);
-    DEBUG_PORT.print(", \"voltage\" : ");
-    DEBUG_PORT.print(double((analogRead(VOLTAGE_PIN)* 2))/1000);
-    DEBUG_PORT.println("}}");
-    logJsonRecordDiagnostic(averageTryCount, averageSatelliteCount, averageWakeupPerLock, millisTracked, lastLockTimestamp, double((analogRead(VOLTAGE_PIN)* 2))/1000);
-    DEBUG_PORT.println("updated");
+  double voltage = (static_cast<double>(analogRead(VOLTAGE_PIN)) * 2.0) / 1000.0;
+
+    Serial.print("UPDATE: {\"diagnostics\" : {");
+    Serial.print("\"averageTryCount\" : ");
+    Serial.print(averageTryCount);
+    Serial.print(", \"averageSatelliteCount\" : ");
+    Serial.print(averageSatelliteCount);
+    Serial.print(", \"averageWakeupPerLock\" : ");
+    Serial.print(averageWakeupPerLock);
+    Serial.print(", \"uptime\" : ");
+    Serial.print(millisTracked);
+    Serial.print(", \"lastLockTimestamp\" : ");
+    Serial.print(lastLockTimestamp);
+    Serial.print(", \"voltage\" : ");
+    Serial.print(double((analogRead(VOLTAGE_PIN)* 2))/1000);
+    Serial.println("}}");
+  logJsonRecordDiagnostic(
+      averageTryCount,
+      averageSatelliteCount,
+      averageWakeupPerLock,
+      static_cast<long>(millisTracked),
+      static_cast<long>(lastLockTimestamp),
+      voltage
+  );
 }
 
-
-static void doSomeWork( const gps_fix & fix );
-static void doSomeWork( const gps_fix & fix )
-{
-  //  This is the best place to do your time-consuming work, right after
-  //     the RMC sentence was received.  If you do anything in "loop()",
-  //     you could cause GPS characters to be lost, and you will not
-  //     get a good lat/lon.
-  //  For this example, we just print the lat/lon.  If you print too much,
-  //     this routine will not get back to "loop()" in time to process
-  //     the next set of GPS data.
+static void doSomeWork(const gps_fix &fix) {
   if (fix.valid.location && fix.satellites >= 6) {
     foundSignal = true;
     watchdog = WATCHDOG_RESET;
-    
-    // // create payload for post
-    uint32_t timestamp = (NeoGPS::clock_t) fix.dateTime + 946684800UL;
-    
-    DEBUG_PORT.println("");
-    DEBUG_PORT.print("UPDATE: {\"readings\" : [{\"timestamp\" : ");
-    DEBUG_PORT.print(timestamp);
-    DEBUG_PORT.print(", \"latitude\" : ");
-    printL( DEBUG_PORT, fix.latitudeL() );
-    DEBUG_PORT.print(", \"longitude\" : ");
-    printL( DEBUG_PORT, fix.longitudeL() );
-    DEBUG_PORT.println("}]}");
+    uint32_t timestamp = static_cast<NeoGPS::clock_t>(fix.dateTime) + 946684800UL;
 
+    Serial.println("");
+    Serial.print("UPDATE: {\"readings\" : [{\"timestamp\" : ");
+    Serial.print(timestamp);
+    Serial.print(", \"latitude\" : ");
+    Serial.print(stringL(fix.latitudeL()));
+    Serial.print(", \"longitude\" : ");
+    Serial.print(stringL(fix.longitudeL()));
+    Serial.println("}]}");
+    
     logJsonRecordReading(timestamp, stringL(fix.latitudeL()), stringL(fix.longitudeL()));
 
-    lastLockTimestamp = timestamp; // diagnostics
-    successfulLocks++; //diagnostics
-    locks++; //diagnostics
+    lastLockTimestamp = timestamp;
+    successfulLocks++;
+    locks++;
     tries += triesThisTime;
     triesThisTime = 0;
   } else {
-    // No valid location data yet!
-    DEBUG_PORT.print(fix.satellites);
-   DEBUG_PORT.println( " satellites" );
-    // not required for benchmarking
+    Serial.print(", ");
+    Serial.print(fix.satellites);
   }
-  totalSatellites += fix.satellites; // diagnostics
+  totalSatellites += fix.satellites;
+}
 
-} // doSomeWork
-
-//------------------------------------
-
-static void GPSloop();
-static void GPSloop()
-{
-  while (gps.available( Serial2 )){
-   
-    doSomeWork( gps.read() );
-  }
-    
-} // GPSloop
-  
-//--------------------------
-
-void setup()
-{
+void setup() {
+  WiFi.mode(WIFI_OFF);
   pinMode(GPS_POWER, OUTPUT);
   digitalWrite(GPS_POWER, HIGH);
   pinMode(VOLTAGE_PIN, INPUT);
   randomSeed(analogRead(A0));
   pinMode(DIAGNOSTICS_OVERRIDE, INPUT);
+
   DEBUG_PORT.begin(115200);
-  while (!DEBUG_PORT)
-    ;
+  while (!DEBUG_PORT) {}
 
-  DEBUG_PORT.print( F("NMEAloc.INO: started\n") );
-  DEBUG_PORT.print( F("fix object size = ") );
-  DEBUG_PORT.println( sizeof(gps.fix()) );
-  DEBUG_PORT.print( F("NMEAGPS object size = ") );
-  DEBUG_PORT.println( sizeof(gps) );
-  DEBUG_PORT.println( F("Looking for GPS device on " GPS_PORT_NAME) );
-
-
-  #ifdef NMEAGPS_NO_MERGING
-    DEBUG_PORT.println( F("Only displaying data from xxRMC sentences.\n  Other sentences may be parsed, but their data will not be displayed.") );
-  #endif
-  DEBUG_PORT.flush();
-    while (!flash.begin()) {
-   
+  while (!flash.begin()) {
     Serial.println("Flash init failed!");
     delay(500);
     flash.powerUp();
   }
-  //flash.powerUp();
+
   Serial.println("Flash init SUCCESS"); 
   Serial.print("Current reads write location: ");
   Serial.println(currentReadSlot);
   Serial.print("Current reads read location: "); 
-  Serial.println(targetReadAddr);
-    Serial.print("Current diagnostics write location: ");
+  Serial.println(targetReadSlot);
+  Serial.print("Current diagnostics write location: ");
   Serial.println(currentDiagnosticsSlot);
   Serial.print("Current diagnostics read location: "); 
-  Serial.println(targetDiagnosticsReadAddr);
+  Serial.println(targetDiagnosticsSlot);
   Serial.print("Battery voltage: "); 
   Serial.println(double((analogRead(VOLTAGE_PIN)* 2))/1000);
-  Serial2.begin(9600, SERIAL_8N1, RXPin, TXPin); 
-  wakeups++; //diagnostics
+
+  Serial2.begin(9600, SERIAL_8N1, RXPin, TXPin);
+  wakeups++;
 }
 
-//--------------------------
+void sleep(){
+  Serial.println("Forced sleeping");
+      flash.powerDown();
+      DEBUG_PORT.flush();
+      DEBUG_PORT.end();
+      gpsPort.flush();
+      digitalWrite(GPS_POWER, LOW);
 
-void loop()
-{
-   while (gps.available( gpsPort )){
-      while(foundSignal == false && gps.available( gpsPort )){
-        triesThisTime++; //diagnostics
-        attempts++; //diagnostics
-        doSomeWork( gps.read() );
-      }
-      int powerDownPeriod = POWER_DOWN_PERIOD;
-      if(foundSignal || watchdog <= 0 || millis() > ((unsigned long)WATCHDOG_RESET * 2000)){// wokeUp will give us a rtc timeout. time out if gps serial is stalling
-        DEBUG_PORT.println(lastDiagnosticMessage);
-        DEBUG_PORT.println(millisTracked);
-        millisTracked+= millis();
-        if(!foundSignal && random(1) == 0){
-          logJsonRecordReading(100, "-38.141654", "145.1510192");
-        }
-        if((millisTracked > lastDiagnosticMessage + DIAGNOSTIC_PERIOD && successfulLocks > 0 && locks > 0 /* && (targetReadAddr < currentReadSlot) || targetDiagnosticsReadAddr < currentDiagnosticsSlot*/) || digitalRead(DIAGNOSTICS_OVERRIDE) == HIGH){
-          ocean_crawler_diagnostics();
-          DEBUG_PORT.println( "uploading to server" );
-          lastDiagnosticMessage = millisTracked;
-          clearReadingsBuffer();
-        }
-        //  successfulLocks ++;
-        DEBUG_PORT.println( "Sleeping" );
-        flash.powerDown();
-        // turn off gps
-        DEBUG_PORT.flush();
-        DEBUG_PORT.end();
-        gpsPort.flush();
-        //.end();
-        digitalWrite(GPS_POWER, LOW);
-
-        // power down 
-        esp_sleep_enable_timer_wakeup(POWER_DOWN_PERIOD * 1000000);
-        esp_deep_sleep_start();
-      }else{
-        watchdog --;
-      }
-      foundSignal = false; // reset until the next power on
+      NimBLEDevice::deinit(true);
+      esp_sleep_enable_timer_wakeup(POWER_DOWN_PERIOD * 1000000ULL);
+      esp_deep_sleep_start();
+}
+void loop() {
+  if(millis() > (static_cast<unsigned long>(WATCHDOG_RESET) * 2000UL)){
+    sleep();
+  }
+  while (gps.available(gpsPort)) {
+    while (!foundSignal && gps.available(gpsPort)) {
+      triesThisTime++;
+      attempts++;
+      doSomeWork(gps.read());
     }
+
+    if (foundSignal || watchdog <= 0 || millis() > (static_cast<unsigned long>(WATCHDOG_RESET) * 1000UL)) {
+      DEBUG_PORT.println("\n");
+      millisTracked += millis();
+      if (!foundSignal && random(1) == 0) {
+        //logJsonRecordReading(100, "-38.141654", "145.1510192"); // only for diagnostics
+      }
+
+      if ((millisTracked > lastDiagnosticMessage + DIAGNOSTIC_PERIOD && successfulLocks > 0 && locks > 0)
+          || digitalRead(DIAGNOSTICS_OVERRIDE) == HIGH) {
+        ocean_crawler_diagnostics();
+        lastDiagnosticMessage = millisTracked;
+        clearReadingsBuffer();
+      }
+      Serial.println("sleeping");
+      flash.powerDown();
+      DEBUG_PORT.flush();
+      DEBUG_PORT.end();
+      gpsPort.flush();
+      digitalWrite(GPS_POWER, LOW);
+
+      NimBLEDevice::deinit(true);
+      esp_sleep_enable_timer_wakeup(POWER_DOWN_PERIOD * 1000000ULL);
+      esp_deep_sleep_start();
+    } else {
+      watchdog--;
+    }
+    foundSignal = false;
+  }
 }
