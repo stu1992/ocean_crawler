@@ -65,11 +65,16 @@ const int WATCHDOG_RESET = 60;
 const int REST_PAYLOAD_SIZE = 1;
 int watchdog = WATCHDOG_RESET;
 bool foundSignal = false;
-const unsigned long POWER_DOWN_PERIOD = 60*5;
+const unsigned long POWER_DOWN_PERIOD = 60*10;
 const unsigned long DIAGNOSTIC_PERIOD = 60000;
 const int GPS_POWER = 22;
 const int VOLTAGE_PIN = 32;
 const int DIAGNOSTICS_OVERRIDE = 15;
+
+
+RTC_DATA_ATTR uint32_t systemFlags = 0;
+#define GPS_FORCED     (1UL << 0)  // if the GPS module doesn't lock and doesn't increment watch dog. potential wiring fault
+#define VOLTAGE_LOW     (1UL << 1)  // if the battery goes below 3.5v we will need to address the lifespan of the device
 
 RTC_DATA_ATTR unsigned long lastDiagnosticMessage = 0;
 RTC_DATA_ATTR unsigned long millisTracked = 0;
@@ -200,14 +205,15 @@ bool logJsonRecordReading(uint32_t timestamp, String latitude, String longitude)
   return false;
 }
 
-bool logJsonRecordDiagnostic(double avgTry, double avgSat, double avgWake, long uptimeMs, long lastLockTs, double voltage) {
+bool logJsonRecordDiagnostic(double avgTry, double avgSat, double avgWake, long uptimeMs, long lastLockTs, double voltage, uint32_t systemFlags) {
   JsonDocument doc;
-  doc["averageTryCount"] = avgTry;
-  doc["averageSatelliteCount"] = avgSat;
-  doc["averageWakeupPerLock"] = avgWake;
+  doc["avgTry"] = avgTry;
+  doc["avgSat"] = avgSat;
+  doc["avgWake"] = avgWake;
   doc["uptime"] = uptimeMs;
-  doc["lastLockTimestamp"] = lastLockTs;
+  doc["lastLockTs"] = lastLockTs;
   doc["voltage"] = voltage;
+  doc["flags"] = systemFlags;
 
   String jsonStr;
   serializeJson(doc, jsonStr);
@@ -406,13 +412,18 @@ void ocean_crawler_diagnostics() {
       averageWakeupPerLock,
       static_cast<long>(millisTracked),
       static_cast<long>(lastLockTimestamp),
-      voltage
+      voltage,
+      systemFlags
   );
+  // clearing flags after write
+  systemFlags &= ~VOLTAGE_LOW;
+  systemFlags &= ~GPS_FORCED;
 }
 
 static void doSomeWork(const gps_fix &fix) {
   if (fix.valid.location && fix.satellites >= 6) {
     foundSignal = true;
+    systemFlags &= ~GPS_FORCED;
     watchdog = WATCHDOG_RESET;
     uint32_t timestamp = static_cast<NeoGPS::clock_t>(fix.dateTime) + 946684800UL;
 
@@ -457,16 +468,21 @@ void setup() {
   }
 
   Serial.println("Flash init SUCCESS"); 
-  Serial.print("Current reads write location: ");
-  Serial.println(currentReadSlot);
-  Serial.print("Current reads read location: "); 
-  Serial.println(targetReadSlot);
-  Serial.print("Current diagnostics write location: ");
-  Serial.println(currentDiagnosticsSlot);
-  Serial.print("Current diagnostics read location: "); 
-  Serial.println(targetDiagnosticsSlot);
+  Serial.print("Server is ");
+  Serial.print(currentReadSlot - targetReadSlot);
+  Serial.println(" reads behind.");
+  Serial.print("Server is ");
+  Serial.print(currentDiagnosticsSlot - targetDiagnosticsSlot);
+  Serial.println(" diagnostic entries behind.");
+  Serial.print("Will update in ");
+  Serial.print(double((lastDiagnosticMessage + DIAGNOSTIC_PERIOD) - millisTracked)/1000 );
+  Serial.println(" waking seconds.");
   Serial.print("Battery voltage: "); 
-  Serial.println(double((analogRead(VOLTAGE_PIN)* 2))/1000);
+  Serial.print(double((analogRead(VOLTAGE_PIN)* 2))/1000);
+  Serial.println("V.");
+  if((double((analogRead(VOLTAGE_PIN)* 2))/1000) < 3.5){
+    systemFlags |= (VOLTAGE_LOW);
+  }
 
   Serial2.begin(9600, SERIAL_8N1, RXPin, TXPin);
   wakeups++;
@@ -474,18 +490,20 @@ void setup() {
 
 void sleep(){
   Serial.println("Forced sleeping");
-      flash.powerDown();
-      DEBUG_PORT.flush();
-      DEBUG_PORT.end();
-      gpsPort.flush();
-      digitalWrite(GPS_POWER, LOW);
+  flash.powerDown();
+  DEBUG_PORT.flush();
+  DEBUG_PORT.end();
+  gpsPort.flush();
+  digitalWrite(GPS_POWER, LOW);
 
-      NimBLEDevice::deinit(true);
-      esp_sleep_enable_timer_wakeup(POWER_DOWN_PERIOD * 1000000ULL);
-      esp_deep_sleep_start();
+  NimBLEDevice::deinit(true);
+  esp_sleep_enable_timer_wakeup(POWER_DOWN_PERIOD * 1000000ULL);
+  esp_deep_sleep_start();
 }
 void loop() {
   if(millis() > (static_cast<unsigned long>(WATCHDOG_RESET) * 2000UL)){
+    systemFlags |= (GPS_FORCED);
+    ocean_crawler_diagnostics();
     sleep();
   }
   while (gps.available(gpsPort)) {
@@ -502,7 +520,7 @@ void loop() {
         //logJsonRecordReading(100, "-38.141654", "145.1510192"); // only for diagnostics
       }
 
-      if ((millisTracked > lastDiagnosticMessage + DIAGNOSTIC_PERIOD && successfulLocks > 0 && locks > 0)
+      if ((millisTracked > lastDiagnosticMessage + DIAGNOSTIC_PERIOD && successfulLocks > 0 && locks > 0 || systemFlags != 0)
           || digitalRead(DIAGNOSTICS_OVERRIDE) == HIGH) {
         ocean_crawler_diagnostics();
         lastDiagnosticMessage = millisTracked;

@@ -11,24 +11,27 @@ public class DiagnosticsHistoryEntity
     [Column("id")]
     public long id { get; set; }
     [Column("last_lock_timestamp")]
-    public long lastLockTimestamp { get; set; }
+    public long lastLockTs { get; set; }
 
     [Column("crawler_id")]
     public int CrawlerId { get; set; }
 
     [Column("uptime")]
-    public long Uptime { get; set; }
+    public long uptime { get; set; }
 
     [Column("average_try_count")]
-    public double averageTryCount { get; set; }
+    public double avgTry { get; set; }
 
     [Column("average_satellite_count")]
-    public double averageSatelliteCount { get; set; }
+    public double avgSat { get; set; }
 
     [Column("average_wakeup_per_lock")]
-    public double averageWakeupPerLock { get; set; }
+    public double avgWake { get; set; }
     [Column("voltage")]
-    public double voltage { get; set; }
+    public double? voltage { get; set; }
+
+    [Column("flags")]
+    public long? flags { get; set; }
 
 }
 

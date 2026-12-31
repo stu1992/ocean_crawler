@@ -53,12 +53,37 @@ app.MapGet("/locationHistory/{crawlerId}", (int crawlerId, GpsContext gpsContext
     {
         result.GpsHistory.Add(new GpsData(data.Timestamp, data.Latitude, data.Longitude));
     }
+
+    // remove 1 or 2 at the end so we get an array divisable by 3
+    if(result.GpsHistory.Count % 3 != 0)
+    {
+        result.GpsHistory.RemoveAt(result.GpsHistory.Count-1);
+    }
+    if (result.GpsHistory.Count % 3 != 0)
+    {
+        result.GpsHistory.RemoveAt(result.GpsHistory.Count - 1);
+    }
+
     result.currentLatitude = locations?.Last().Latitude ?? 0.0;
     result.currentLongitude = locations?.Last().Longitude ?? 0.0;
     var jsonString = JsonConvert.SerializeObject(result);
     return jsonString;
 })
 .WithName("locationHistory");
+
+app.MapGet("/diagnosticsHistory/{crawlerId}", (int crawlerId, DiagnosticsContext diagnosticsContext) =>
+{
+    var rows = diagnosticsContext.diagnostics_history
+            .Where(u => u.CrawlerId == crawlerId)
+        .OrderByDescending(b => b.id)
+        .Take(20)
+        .OrderBy(x => x.id);
+    rows.ToList();
+   
+    var jsonString = JsonConvert.SerializeObject(rows);
+    return jsonString;
+})
+.WithName("diagnosticsHistory");
 
 app.MapPost("/addHistory", (HistoryDto payload, GpsContext readings, CrawlerContext crawlersContext) =>
 {
@@ -92,12 +117,13 @@ app.MapPost("/addDiagnostics", (DiagnosticsDto payload, DiagnosticsContext diagn
             var entity = new DiagnosticsHistoryEntity
             {
                 CrawlerId = crawlerFound!.id,
-                lastLockTimestamp = diag.lastLockTimestamp,
-                averageSatelliteCount = diag.averageSatelliteCount,
-                averageTryCount = diag.averageTryCount,
-                averageWakeupPerLock = diag.averageWakeupPerLock,
-                Uptime = diag.uptime,
+                lastLockTs = diag.lastLockTs,
+                avgSat = diag.avgSat,
+                avgTry = diag.avgTry,
+                avgWake = diag.avgWake,
+                uptime = diag.uptime,
                 voltage = diag.voltage,
+                flags = diag.flags
             };
             diagnosticsContext.diagnostics_history.Add(entity);
             diagnosticsContext.SaveChanges();
@@ -120,4 +146,4 @@ class LocationInfo()
 }
 public record DiagnosticsDto(string uuid, List<Diagnostics> diagnostics);
 
-public record Diagnostics(long lastLockTimestamp, double averageTryCount, double averageSatelliteCount, double averageWakeupPerLock, long uptime, double voltage);
+public record Diagnostics(long lastLockTs, double avgTry, double avgSat, double avgWake, long uptime, double voltage, long flags);

@@ -1,10 +1,12 @@
 
 import './App.css';
 import {Map} from './Map';
+import {Diagnostics} from './Diagnostics';
 import { useState, useEffect } from 'react';
 import 'leaflet/dist/leaflet.css';
 function App() {
     const [gpsData, setgpsData] = useState(null);
+    const [diagnosticsData, setDiagnosticsData] = useState(null);
     const [crawlerSelect, setCrawlerSelect] = useState(null)
 
   // 2. Manage the selected value state
@@ -27,6 +29,9 @@ function App() {
       const response = await fetch('api/locationHistory/'+ selectedValue);
       const json = await response.json();
       setgpsData(json);
+      const diagnosticsResponse = await fetch('api/diagnosticsHistory/'+ selectedValue);
+      const diagnosticsJson = await diagnosticsResponse.json();
+      setDiagnosticsData(diagnosticsJson);
     }
     startFetching();
   }, [selectedValue]);
@@ -51,6 +56,7 @@ function App() {
       </div>
     <div className="App">
       {gpsData !== undefined && gpsData !== null && <Map gpsData={gpsData}/> }
+      {diagnosticsData !== undefined && diagnosticsData !== null && <Diagnostics diagnostics={diagnosticsData}/> }
     </div>
     </>
   );
