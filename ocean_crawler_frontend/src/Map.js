@@ -27,7 +27,6 @@ chunks.shift();
 chunks = chunks.reverse();
 chunks = chunks.filter(x => (x[1][1] * x[2][1] >0 && x[1][1] * x[2][1] <25000) || (x[1][1] * x[2][1] <0 && x[1][1] * x[2][1] >-50));
 
-console.log(chunks);
 return(
   <MapContainer center={[gpsData['currentLatitude'],gpsData['currentLongitude']]} zoom={9} scrollWheelZoom={true} tap={false}>
     <ChangeView center={[gpsData['currentLatitude'],gpsData['currentLongitude']]} zoom={9} /> 

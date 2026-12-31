@@ -54,14 +54,10 @@ app.MapGet("/locationHistory/{crawlerId}", (int crawlerId, GpsContext gpsContext
         result.GpsHistory.Add(new GpsData(data.Timestamp, data.Latitude, data.Longitude));
     }
 
-    // remove 1 or 2 at the end so we get an array divisable by 3
-    if(result.GpsHistory.Count % 3 != 0)
+    // due to all kinds of sloppy engineering, we need a certain number of elements to exist in the array to draw the lines
+    while(result.GpsHistory.Count % 6 != 0)
     {
         result.GpsHistory.RemoveAt(result.GpsHistory.Count-1);
-    }
-    if (result.GpsHistory.Count % 3 != 0)
-    {
-        result.GpsHistory.RemoveAt(result.GpsHistory.Count - 1);
     }
 
     result.currentLatitude = locations?.Last().Latitude ?? 0.0;
